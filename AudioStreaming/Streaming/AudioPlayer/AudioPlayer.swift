@@ -145,8 +145,9 @@ open class AudioPlayer {
         frameFilterProcessor
     }
 
-    /// An `AVAudioFormat` object for the canonical audio stream
-    private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
+    /// An `AVAudioFormat` object for the canonical audio stream.
+    /// Built from `configuration.outputSampleRate` in `init` and fixed for the player's lifetime.
+    private let outputAudioFormat: AVAudioFormat
 
     /// Keeps track of the player's state before being paused.
     private var stateBeforePaused: InternalState = .initial
@@ -185,7 +186,13 @@ open class AudioPlayer {
 
     public init(configuration: AudioPlayerConfiguration = .default,
                 clientCertificateProvider: ClientCertificateProvider? = nil) {
-        self.configuration = configuration.normalizeValues()
+        let normalizedConfiguration = configuration.normalizeValues()
+        self.configuration = normalizedConfiguration
+        // `normalizeValues` guarantees a positive rate, so this cannot fail.
+        outputAudioFormat = .init(commonFormat: .pcmFormatFloat32,
+                                  sampleRate: normalizedConfiguration.outputSampleRate,
+                                  channels: 2,
+                                  interleaved: true)!
         let engine = AVAudioEngine()
         audioEngine = engine
         rendererContext = AudioRendererContext(configuration: configuration, outputAudioFormat: outputAudioFormat)
@@ -204,7 +211,8 @@ open class AudioPlayer {
         fileStreamProcessor = AudioFileStreamProcessor(
             playerContext: playerContext,
             rendererContext: rendererContext,
-            outputAudioFormat: outputAudioFormat.basicStreamDescription
+            outputAudioFormat: outputAudioFormat.basicStreamDescription,
+            assumeEncoderDelay: self.configuration.assumeEncoderDelay
         )
 
         playerRenderProcessor = AudioPlayerRenderProcessor(
@@ -267,9 +275,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func play(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func play(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         play(audioEntry: audioEntry)
     }
 
@@ -338,9 +346,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func queue(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func queue(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         queue(audioEntry: audioEntry)
     }
 
@@ -408,24 +416,35 @@ open class AudioPlayer {
     public func stop(clearQueue: Bool = true) {
         guard playerContext.internalState != .stopped else { return }
 
-        serializationQueue.sync {
+        // Capture what is being stopped now: the teardown below runs later on `sourceQueue`, and a
+        // `play` or `queue` call made in the meantime must not be undone by it.
+        let stoppedEntries = serializationQueue.sync { () -> (reading: AudioEntry?, playing: AudioEntry?) in
             stopEngine(reason: .userAction)
+            if clearQueue {
+                self.clearQueue()
+            }
+            return playerContext.entriesLock.withLock {
+                (playerContext.audioReadingEntry, playerContext.audioPlayingEntry)
+            }
         }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
-            self.playerContext.audioReadingEntry?.delegate = nil
-            self.playerContext.audioReadingEntry?.close()
-            if let playingEntry = self.playerContext.audioPlayingEntry {
-                self.processFinishPlaying(entry: playingEntry, with: nil)
+            if let readingEntry = stoppedEntries.reading {
+                readingEntry.delegate = nil
+                readingEntry.close()
+            }
+            if let playingEntry = stoppedEntries.playing {
+                self.processFinishPlaying(entry: playingEntry, with: nil, stopReason: .userAction)
             }
 
-            if clearQueue {
-                self.clearQueue()
-            }
             self.playerContext.entriesLock.lock()
-            self.playerContext.audioReadingEntry = nil
-            self.playerContext.audioPlayingEntry = nil
+            if self.playerContext.audioReadingEntry === stoppedEntries.reading {
+                self.playerContext.audioReadingEntry = nil
+            }
+            if self.playerContext.audioPlayingEntry === stoppedEntries.playing {
+                self.playerContext.audioPlayingEntry = nil
+            }
             self.playerContext.entriesLock.unlock()
 
             self.processSource()
@@ -826,7 +845,9 @@ open class AudioPlayer {
         }
     }
 
-    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?) {
+    /// - parameter stopReason: The reason reported to the delegate for `entry`. When `nil`, the player's
+    /// `stopReason` at the time the delegate is called is used.
+    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?, stopReason: AudioPlayerStopReason? = nil) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         guard entry == playingEntry else { 
             return 
@@ -864,15 +885,14 @@ open class AudioPlayer {
 
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
                 asyncOnMain { [weak self] in
                     guard let self else { return }
                     self.delegate?.audioPlayerDidFinishPlaying(
                         player: self,
                         entryId: entryId,
-                        stopReason: self.stopReason,
+                        stopReason: stopReason ?? self.stopReason,
                         progress: progress,
                         duration: duration
                     )
@@ -914,8 +934,7 @@ open class AudioPlayer {
             playerContext.entriesLock.unlock()
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
 
                 sourceQueue.async { [weak self] in
@@ -925,7 +944,7 @@ open class AudioPlayer {
                         self.delegate?.audioPlayerDidFinishPlaying(
                             player: self,
                             entryId: entryId,
-                            stopReason: self.stopReason,
+                            stopReason: stopReason ?? self.stopReason,
                             progress: progress,
                             duration: duration
                         )
@@ -1091,13 +1110,9 @@ extension AudioPlayer: AudioStreamSourceDelegate {
             return
         }
 
-        // Flush any remaining packets from AudioFileStream before marking EOF
-        // This is critical for formats like FLAC that use sync words to determine packet boundaries.
-        // Without this flush, the final partial packet will not be delivered.
-        let flushStatus = fileStreamProcessor.flushRemainingPackets()
-        if flushStatus != noErr {
-            Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
-        }
+        // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
+        // for the flush) and the frames the converter still holds, before the last frame is marked
+        fileStreamProcessor.finishStream()
 
         readingEntry.lock.lock()
         readingEntry.framesState.lastFrameQueued = readingEntry.framesState.queued
