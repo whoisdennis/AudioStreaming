@@ -159,6 +159,11 @@ open class AudioPlayer {
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
     private let rateNode = AVAudioUnitTimePitch()
 
+    #if os(macOS)
+    /// Follows the system's default output; see `followDefaultOutputDevice()`.
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    #endif
+
     /// An object representing the context of the audio render.
     /// Holds the audio buffer and in/out lists as required by the audio rendering
     private let rendererContext: AudioRendererContext
@@ -230,9 +235,15 @@ open class AudioPlayer {
         configPlayerNode()
         configureRateNode()
         setupEngine()
+        #if os(macOS)
+        followDefaultOutputDevice()
+        #endif
     }
 
     deinit {
+        #if os(macOS)
+        stopFollowingDefaultOutputDevice()
+        #endif
         // The IO thread keeps pulling from the render callback until the hardware is stopped,
         // so stop it before the buffers it renders into are freed.
         player.auAudioUnit.stopHardware()
@@ -1138,3 +1149,56 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         }
     }
 }
+
+#if os(macOS)
+extension AudioPlayer {
+    private static var defaultOutputAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                   mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// On the Mac the engine's output unit keeps the device it opened. When the system output moves, to AirPlay from
+    /// the route picker or to headphones, the engine would go on playing on the old device. Move it along.
+    fileprivate func followDefaultOutputDevice() {
+        var address = Self.defaultOutputAddress
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.applyDefaultOutputDevice()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                         serializationQueue, listener)
+        if status == noErr { defaultOutputListener = listener }
+    }
+
+    fileprivate func stopFollowingDefaultOutputDevice() {
+        guard let listener = defaultOutputListener else { return }
+        var address = Self.defaultOutputAddress
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                               serializationQueue, listener)
+        defaultOutputListener = nil
+    }
+
+    /// Runs on `serializationQueue`, where the engine is started and paused.
+    private func applyDefaultOutputDevice() {
+        var address = Self.defaultOutputAddress
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != 0, let unit = audioEngine.outputNode.audioUnit else { return }
+        var current = AudioDeviceID(0)
+        var currentSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &currentSize)
+        guard current != device else { return }
+        let wasRunning = audioEngine.isRunning
+        if wasRunning { audioEngine.pause() }
+        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &device, UInt32(MemoryLayout<AudioDeviceID>.size))
+        if wasRunning {
+            do { try audioEngine.start() } catch {
+                Logger.error("restarting the engine on the new output failed: \(error.localizedDescription)", category: .generic)
+            }
+        }
+        Logger.debug("output moved to device \(device) (status \(status))", category: .generic)
+    }
+}
+#endif
