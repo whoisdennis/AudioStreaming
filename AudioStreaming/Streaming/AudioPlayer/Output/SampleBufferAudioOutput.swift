@@ -191,11 +191,13 @@ final class SampleBufferAudioOutput: AudioOutput {
         // thread when made off it) then reads again instead of being lost
         route.onChange = { [weak self] in
             guard let self else { return }
-            self.updateLeadLimit()
-            // the lead limit may have grown
-            self.queue.async { self.requestData() }
+            self.queue.async {
+                self.updateLeadLimit()
+                // the lead limit may have grown
+                self.requestData()
+            }
         }
-        updateLeadLimit()
+        queue.async { [weak self] in self?.updateLeadLimit() }
         queue.setSpecific(key: queueKey, value: ())
         setUpRenderer()
         #if !os(macOS)
@@ -407,6 +409,8 @@ final class SampleBufferAudioOutput: AudioOutput {
             guard let self else { return }
             self.isEndOfStream = true
             self.removeStallObserver()
+            // no more audio comes: play what is left, however short, so the end is heard
+            if self.isStalled { self.resumeAfterStall() }
         }
     }
 
@@ -826,19 +830,24 @@ final class SampleBufferAudioOutput: AudioOutput {
             updateFilterTimer()
         }
         if isStalled, end - stallFrame >= prerollFrames {
-            isStalled = false
-            if wantsRunning {
-                synchronizer.setRate(clockRate, time: CMTime(value: stallFrame, timescale: sampleRate))
-            }
-            Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
-            if let diagnostics = Self.diagnostics, let stalledAt {
-                diagnostics(String(format: "[RENDERER] resumed after %.0f ms",
-                                   Double(DispatchTime.now().uptimeNanoseconds &- stalledAt.uptimeNanoseconds) / 1e6))
-            }
-            stalledAt = nil
-            updateFilterTimer()
-            onResume?()
+            resumeAfterStall()
         }
+    }
+
+    private func resumeAfterStall() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        isStalled = false
+        if wantsRunning {
+            synchronizer.setRate(clockRate, time: CMTime(value: stallFrame, timescale: sampleRate))
+        }
+        Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
+        if let diagnostics = Self.diagnostics, let stalledAt {
+            diagnostics(String(format: "[RENDERER] resumed after %.0f ms",
+                               Double(DispatchTime.now().uptimeNanoseconds &- stalledAt.uptimeNanoseconds) / 1e6))
+        }
+        stalledAt = nil
+        updateFilterTimer()
+        onResume?()
     }
 
     /// Nothing to render: stop pulling, retry shortly, and stall the clock if it reaches the end.
@@ -901,14 +910,14 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.stallObserver = nil
     }
 
+    /// On `queue` only: a read of the route and the write of its limit can't be overtaken by an older read.
     private func updateLeadLimit() {
+        dispatchPrecondition(condition: .onQueue(queue))
         let limit = route.leadLimit()
         lock.withLock { leadLimitFrames = limit.map { Int64($0 * Double(sampleRate)) } }
         Logger.debug("sample buffer output: rendering ahead \(limit.map { "up to \($0) s" } ?? "as far as the renderer takes")",
                      category: .audioRendering)
-        // called from the initializer and the route's notifications: report on the output queue like the rest
-        let line = "[RENDERER] lead \(limit.map { String(format: "%.2f s", $0) } ?? "none") background=\(route.isInBackground ? "yes" : "no")"
-        queue.async { Self.diagnostics?(line) }
+        Self.diagnostics?("[RENDERER] lead \(limit.map { String(format: "%.2f s", $0) } ?? "none") background=\(route.isInBackground ? "yes" : "no")")
     }
 
     private func scheduleRetry() {

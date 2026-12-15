@@ -30,4 +30,59 @@ final class SampleBufferAudioOutputTests: XCTestCase {
         XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(trimmed), flushTime)
         XCTAssertEqual(CMSampleBufferGetTotalSampleSize(trimmed), 3096 * 8)
     }
+
+    /// A stall with less than the resume amount left, then the end of the stream: what is left plays and
+    /// the clock runs to the end, instead of staying stopped with the end never heard.
+    func testEndOfStreamResumesAStallWithLessThanTheResumeAmountLeft() throws {
+        try XCTSkipUnless(hasAudioOutputDevice(), "no audio output device")
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: true))
+        let source = FakeDecodedAudio(frames: 22050) // 0.5 s: five full renders, then 1570 frames short of one
+        let output = try XCTUnwrap(SampleBufferAudioOutput(
+            format: format,
+            framesRequiredAfterStall: 4410,
+            bufferFrameCount: 44100,
+            render: { frameCount, _ in source.take(frameCount) },
+            renderableAudio: { source.renderable() }
+        ))
+        defer { output.shutdown() }
+        output.route.leadLimitOverride = .some(nil)
+        let stalled = expectation(description: "stalled")
+        let resumed = expectation(description: "resumed")
+        output.onStall = { stalled.fulfill() }
+        output.onResume = { resumed.fulfill() }
+
+        try output.start()
+        wait(for: [stalled], timeout: 3)
+        // the item is decoded to its end: 1570 frames (36 ms) left, less than the 100 ms a resume waits for
+        source.finishDecoding()
+        output.endOfStream()
+        wait(for: [resumed], timeout: 2)
+    }
+}
+
+/// Decoded audio for `SampleBufferAudioOutput`, silence, counted in frames.
+private final class FakeDecodedAudio {
+    private let lock = NSLock()
+    private var available: UInt32
+    private var decodedToTheEnd = false
+
+    init(frames: UInt32) {
+        available = frames
+    }
+
+    func take(_ frameCount: UInt32) -> (rendered: UInt32, content: UInt32) {
+        lock.withLock {
+            let frames = min(frameCount, available)
+            available -= frames
+            return (frames, frames)
+        }
+    }
+
+    func renderable() -> (availableFrames: UInt32, hasPlayingEntry: Bool, playingEntryFramesLeft: Int?) {
+        lock.withLock { (available, true, decodedToTheEnd ? Int(available) : nil) }
+    }
+
+    func finishDecoding() {
+        lock.withLock { decodedToTheEnd = true }
+    }
 }
