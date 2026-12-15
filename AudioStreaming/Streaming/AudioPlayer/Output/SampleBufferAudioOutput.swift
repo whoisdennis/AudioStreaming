@@ -187,13 +187,15 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.renderableAudio = renderableAudio
         self.format = format
 
-        updateLeadLimit()
+        // subscribe before the first read: a change in between (the route reads the app state on the main
+        // thread when made off it) then reads again instead of being lost
         route.onChange = { [weak self] in
             guard let self else { return }
             self.updateLeadLimit()
             // the lead limit may have grown
             self.queue.async { self.requestData() }
         }
+        updateLeadLimit()
         queue.setSpecific(key: queueKey, value: ())
         setUpRenderer()
         #if !os(macOS)
@@ -904,7 +906,9 @@ final class SampleBufferAudioOutput: AudioOutput {
         lock.withLock { leadLimitFrames = limit.map { Int64($0 * Double(sampleRate)) } }
         Logger.debug("sample buffer output: rendering ahead \(limit.map { "up to \($0) s" } ?? "as far as the renderer takes")",
                      category: .audioRendering)
-        Self.diagnostics?("[RENDERER] lead \(limit.map { String(format: "%.2f s", $0) } ?? "none") background=\(route.isInBackground ? "yes" : "no")")
+        // called from the initializer and the route's notifications: report on the output queue like the rest
+        let line = "[RENDERER] lead \(limit.map { String(format: "%.2f s", $0) } ?? "none") background=\(route.isInBackground ? "yes" : "no")"
+        queue.async { Self.diagnostics?(line) }
     }
 
     private func scheduleRetry() {

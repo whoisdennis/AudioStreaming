@@ -22,7 +22,11 @@ import UIKit
 ///   command), then followed by the lifecycle notifications.
 final class AudioOutputRoute {
     /// Called when the route may have changed, on an arbitrary thread
-    var onChange: (() -> Void)?
+    var onChange: (() -> Void)? {
+        get { lock.withLock { _onChange } }
+        set { lock.withLock { _onChange = newValue } }
+    }
+    private var _onChange: (() -> Void)?
 
     /// Overrides the limit, for tests. `.some(nil)` means no limit.
     var leadLimitOverride: TimeInterval?? {
