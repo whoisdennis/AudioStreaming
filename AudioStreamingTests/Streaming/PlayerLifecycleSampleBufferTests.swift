@@ -443,20 +443,22 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertGreaterThan(output.unheardContentSeconds(), 0.5, "the renderer takes more without a limit")
     }
 
-    /// A locked iPhone wakes the app late: refill timers that fire 0.6 s late drain a short local lead,
-    /// and the clock stops again and again (heard as dropouts on AirPods).
-    func testLateRefillsLeaveGapsWithAShortLead() throws {
-        let gaps = try gapsWhileRefillsAreLate { $0.route.leadLimitOverride = .some(0.4) }
-        XCTAssertGreaterThan(gaps, 0)
+    /// Refill timers that fire 0.6 s late drain a short local lead: the clock stops at the end of what is
+    /// enqueued and resumes with the refill, instead of running on in silence (a gap, still `.playing`).
+    func testLateRefillsStallInsteadOfLeavingGapsWithAShortLead() throws {
+        let (gaps, states) = try whileRefillsAreLate { $0.route.leadLimitOverride = .some(0.4) }
+        XCTAssertEqual(gaps, 0)
+        XCTAssertTrue(states.contains(.bufferring), "states \(states)")
     }
 
     /// In the background there's no lead limit: the renderer holds seconds, late refills don't stall it.
-    func testLateRefillsLeaveNoGapsInTheBackground() throws {
-        let gaps = try gapsWhileRefillsAreLate { output in
+    func testLateRefillsDoNotInterruptInTheBackground() throws {
+        let (gaps, states) = try whileRefillsAreLate { output in
             output.route.leadLimitOverride = nil
             output.route.isInBackground = true
         }
         XCTAssertEqual(gaps, 0)
+        XCTAssertEqual(states, [.playing])
     }
 
     /// Locking and unlocking mid-playback: background lifts the limit and the renderer takes seconds,
@@ -496,7 +498,9 @@ extension PlayerLifecycleSampleBufferTests {
                       "back to the foreground lead, ahead \(output.unheardContentSeconds())")
     }
 
-    private func gapsWhileRefillsAreLate(_ configure: (SampleBufferAudioOutput) -> Void) throws -> Int {
+    private func whileRefillsAreLate(_ configure: (SampleBufferAudioOutput) -> Void) throws
+        -> (gaps: Int, states: Set<AudioPlayerState>)
+    {
         let url = try makeToneFile(seconds: 8)
         let (player, _) = makePlayer()
         defer { player.stop() }
@@ -510,8 +514,7 @@ extension PlayerLifecycleSampleBufferTests {
             states.insert(player.state)
             return false
         }
-        XCTAssertEqual(states, [.playing], "the clock runs on: the gaps aren't stalls")
-        return output.lateRefillGaps
+        return (output.lateRefillGaps, states)
     }
 }
 

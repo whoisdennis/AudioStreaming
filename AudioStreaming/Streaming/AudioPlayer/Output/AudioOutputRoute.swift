@@ -18,6 +18,8 @@ import UIKit
 /// - Unknown route (iOS app on a Mac, Mac Catalyst): no limit, so AirPlay keeps working.
 /// - App in the background (iOS, tvOS; e.g. a locked screen): no limit. Nobody changes the EQ there, and the
 ///   system wakes the app less often: a refill timer that fires late drains a short lead and the audio stalls.
+///   Read from the application state when the route is made (a launch into the background, e.g. by a remote
+///   command), then followed by the lifecycle notifications.
 final class AudioOutputRoute {
     /// Called when the route may have changed, on an arbitrary thread
     var onChange: (() -> Void)?
@@ -34,7 +36,11 @@ final class AudioOutputRoute {
     private var lifecycleObservers = [NSObjectProtocol]()
     private let lock = NSLock()
     private var _isInBackground = false
-    /// The app is in the background (iOS, tvOS). Set from the lifecycle notifications; tests set it directly.
+    /// Whether the app is in the background now, called on the main thread. `nil` where there is no app state.
+    typealias BackgroundStateReader = () -> Bool?
+
+    /// The app is in the background (iOS, tvOS). Read when the route is made, then set from the lifecycle
+    /// notifications; tests set it directly.
     var isInBackground: Bool {
         get { lock.withLock { _isInBackground } }
         set {
@@ -51,7 +57,7 @@ final class AudioOutputRoute {
     )
     #endif
 
-    init() {
+    init(readBackgroundState: @escaping BackgroundStateReader = AudioOutputRoute.systemBackgroundState) {
         #if os(macOS)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onChange?() }
         listenerBlock = block
@@ -75,6 +81,25 @@ final class AudioOutputRoute {
             },
         ]
         #endif
+        #endif
+        // The notifications only report changes: a player made in the background needs the state now.
+        if Thread.isMainThread {
+            if let background = readBackgroundState() { _isInBackground = background }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let background = readBackgroundState() else { return }
+                self?.isInBackground = background
+            }
+        }
+    }
+
+    /// The application's state. `UIApplication.shared` is unavailable in app extensions, so it is looked up.
+    static func systemBackgroundState() -> Bool? {
+        #if canImport(UIKit) && !os(watchOS)
+        guard let application = UIApplication.value(forKey: "sharedApplication") as? UIApplication else { return nil }
+        return application.applicationState == .background
+        #else
+        return nil
         #endif
     }
 

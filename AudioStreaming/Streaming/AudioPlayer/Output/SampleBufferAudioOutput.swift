@@ -706,6 +706,8 @@ final class SampleBufferAudioOutput: AudioOutput {
                lock.withLock({ enqueuedEndFrame }) - currentFrame >= limit
             {
                 stopRequestingData()
+                // if the refill comes too late, the clock stops at the end instead of running on in silence
+                stallAtEnqueuedEnd()
                 scheduleRetry()
                 return
             }
@@ -840,17 +842,21 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Nothing to render: stop pulling, retry shortly, and stall the clock if it reaches the end.
     private func starve() {
         stopRequestingData()
-        if clockStarted, !isStalled, !isEndOfStream, stallObserver == nil {
-            let end = lock.withLock { enqueuedEndFrame }
-            if end <= currentFrame {
-                stall(at: end)
-            } else {
-                stallObserver = addBoundaryObserver(at: end) { [weak self] in
-                    self?.stall(at: end)
-                }
+        stallAtEnqueuedEnd()
+        scheduleRetry()
+    }
+
+    /// Stalls the clock when it reaches the end of the enqueued audio, unless more is enqueued first.
+    private func stallAtEnqueuedEnd() {
+        guard clockStarted, !isStalled, !isEndOfStream, stallObserver == nil else { return }
+        let end = lock.withLock { enqueuedEndFrame }
+        if end <= currentFrame {
+            stall(at: end)
+        } else {
+            stallObserver = addBoundaryObserver(at: end) { [weak self] in
+                self?.stall(at: end)
             }
         }
-        scheduleRetry()
     }
 
     private func stall(at frame: Int64) {
