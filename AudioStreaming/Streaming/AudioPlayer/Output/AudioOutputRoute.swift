@@ -6,6 +6,8 @@
 import AVFoundation
 #if os(macOS)
 import CoreAudio
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// How far ahead the renderer output may render, from the current route.
@@ -14,6 +16,8 @@ import CoreAudio
 ///   changes are heard quickly.
 /// - AirPlay and CarPlay: no limit, they need to buffer far ahead.
 /// - Unknown route (iOS app on a Mac, Mac Catalyst): no limit, so AirPlay keeps working.
+/// - App in the background (iOS, tvOS; e.g. a locked screen): no limit. Nobody changes the EQ there, and the
+///   system wakes the app less often: a refill timer that fires late drains a short lead and the audio stalls.
 final class AudioOutputRoute {
     /// Called when the route may have changed, on an arbitrary thread
     var onChange: (() -> Void)?
@@ -27,6 +31,17 @@ final class AudioOutputRoute {
     private let margin: TimeInterval = 0.25
 
     private var observer: NSObjectProtocol?
+    private var lifecycleObservers = [NSObjectProtocol]()
+    private let lock = NSLock()
+    private var _isInBackground = false
+    /// The app is in the background (iOS, tvOS). Set from the lifecycle notifications; tests set it directly.
+    var isInBackground: Bool {
+        get { lock.withLock { _isInBackground } }
+        set {
+            lock.withLock { _isInBackground = newValue }
+            onChange?()
+        }
+    }
     #if os(macOS)
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputAddress = AudioObjectPropertyAddress(
@@ -49,6 +64,17 @@ final class AudioOutputRoute {
         ) { [weak self] _ in
             self?.onChange?()
         }
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.isInBackground = true
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.isInBackground = false
+            },
+        ]
+        #endif
         #endif
     }
 
@@ -56,6 +82,7 @@ final class AudioOutputRoute {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
         }
+        lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
         #if os(macOS)
         if let listenerBlock {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultOutputAddress, nil, listenerBlock)
@@ -66,6 +93,7 @@ final class AudioOutputRoute {
     /// The most audio to render ahead, in seconds. `nil` means no limit. Reads the route, so cache it.
     func leadLimit() -> TimeInterval? {
         if let leadLimitOverride { return leadLimitOverride }
+        if isInBackground { return nil }
         #if os(macOS)
         return defaultOutputIsAirPlay() ? nil : 0.25 + margin
         #else

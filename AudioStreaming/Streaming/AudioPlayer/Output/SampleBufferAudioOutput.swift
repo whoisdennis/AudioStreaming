@@ -31,6 +31,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Called on the output queue when the renderer fails and can't be recovered. The output stops playing.
     var onFailure: ((Error?) -> Void)?
 
+    /// Receives one line per stall, resume and lead change, for an app's own diagnostics log. Off when `nil`.
+    static var diagnostics: ((String) -> Void)? {
+        get { diagnosticsLock.withLock { _diagnostics } }
+        set { diagnosticsLock.withLock { _diagnostics = newValue } }
+    }
+    private static let diagnosticsLock = NSLock()
+    private static var _diagnostics: ((String) -> Void)?
+
     /// Replaced after a media services reset: set on `queue` with `lock` held, read elsewhere with `lock` held
     private var renderer = AVSampleBufferAudioRenderer()
     private var synchronizer = AVSampleBufferRenderSynchronizer()
@@ -94,6 +102,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var wantsRunning = false
     private var isRequestingData = false
     private var retryTimer: DispatchSourceTimer?
+    /// How late the refill timers fired since the last stall report, for `diagnostics`
+    private var latestRetryLateness: TimeInterval = 0
+    private var maxRetryLateness: TimeInterval = 0
+    private var stalledAt: DispatchTime?
+    /// Added to every refill delay, for tests: a timer the system fires late (a locked iPhone)
+    var addedRetryDelay: TimeInterval = 0
+    /// Refills that came after the clock had passed the enqueued audio: heard as a gap, the clock ran on
+    private(set) var lateRefillGaps = 0
     private var clockStarted = false
     private var isStalled = false
     /// Frame filters: called with the audio as it is heard, from `history`
@@ -811,6 +827,11 @@ final class SampleBufferAudioOutput: AudioOutput {
                 synchronizer.setRate(clockRate, time: CMTime(value: stallFrame, timescale: sampleRate))
             }
             Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
+            if let diagnostics = Self.diagnostics, let stalledAt {
+                diagnostics(String(format: "[RENDERER] resumed after %.0f ms",
+                                   Double(DispatchTime.now().uptimeNanoseconds &- stalledAt.uptimeNanoseconds) / 1e6))
+            }
+            stalledAt = nil
             updateFilterTimer()
             onResume?()
         }
@@ -840,8 +861,30 @@ final class SampleBufferAudioOutput: AudioOutput {
         stallFrame = frame
         synchronizer.setRate(0, time: CMTime(value: frame, timescale: sampleRate))
         Logger.debug("sample buffer output: stalled at \(Double(frame) / Double(sampleRate)) s, waiting for audio", category: .audioRendering)
+        if let diagnostics = Self.diagnostics {
+            let lead = lock.withLock { leadLimitFrames }.map { String(format: "%.2f s", Double($0) / Double(sampleRate)) } ?? "none"
+            let renderable = renderableAudio()
+            diagnostics(String(format: "[RENDERER] stall at %.2f s lead=%@ background=%@ lastRefillLate=%.0f ms maxRefillLate=%.0f ms decodedReady=%.2f s",
+                               Double(frame) / Double(sampleRate), lead, route.isInBackground ? "yes" : "no",
+                               latestRetryLateness * 1000, maxRetryLateness * 1000,
+                               Double(renderable.availableFrames) / Double(sampleRate)))
+            maxRetryLateness = 0
+        }
+        stalledAt = .now()
         updateFilterTimer()
         onStall?()
+    }
+
+    /// The clock ran past the enqueued audio before a refill: the renderer had nothing to play.
+    private func noteGapBeforeRefill() {
+        guard clockStarted, !isStalled, !isEndOfStream, wantsRunning else { return }
+        let gap = currentFrame - lock.withLock { enqueuedEndFrame }
+        guard gap > 0 else { return }
+        lateRefillGaps += 1
+        let lead = lock.withLock { leadLimitFrames }.map { String(format: "%.2f s", Double($0) / Double(sampleRate)) } ?? "none"
+        Self.diagnostics?(String(format: "[RENDERER] gap %.0f ms before a refill late by %.0f ms, lead=%@ background=%@",
+                                 Double(gap) / Double(sampleRate) * 1000, latestRetryLateness * 1000,
+                                 lead, route.isInBackground ? "yes" : "no"))
     }
 
     private func removeStallObserver() {
@@ -855,6 +898,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         lock.withLock { leadLimitFrames = limit.map { Int64($0 * Double(sampleRate)) } }
         Logger.debug("sample buffer output: rendering ahead \(limit.map { "up to \($0) s" } ?? "as far as the renderer takes")",
                      category: .audioRendering)
+        Self.diagnostics?("[RENDERER] lead \(limit.map { String(format: "%.2f s", $0) } ?? "none") background=\(route.isInBackground ? "yes" : "no")")
     }
 
     private func scheduleRetry() {
@@ -864,10 +908,15 @@ final class SampleBufferAudioOutput: AudioOutput {
         let ahead = Double(max(0, lock.withLock { enqueuedEndFrame } - currentFrame)) / Double(sampleRate)
         let delay = min(0.25, max(0.02, ahead / 4))
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + delay, leeway: .milliseconds(10))
+        let deadline = DispatchTime.now() + delay
+        timer.schedule(deadline: deadline + addedRetryDelay, leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.retryTimer = nil
+            let lateness = Double(DispatchTime.now().uptimeNanoseconds &- deadline.uptimeNanoseconds) / 1e9
+            self.latestRetryLateness = max(0, lateness)
+            self.maxRetryLateness = max(self.maxRetryLateness, self.latestRetryLateness)
+            self.noteGapBeforeRefill()
             self.requestData()
         }
         retryTimer = timer

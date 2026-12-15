@@ -442,6 +442,77 @@ extension PlayerLifecycleSampleBufferTests {
         waitUntil(1) { false }
         XCTAssertGreaterThan(output.unheardContentSeconds(), 0.5, "the renderer takes more without a limit")
     }
+
+    /// A locked iPhone wakes the app late: refill timers that fire 0.6 s late drain a short local lead,
+    /// and the clock stops again and again (heard as dropouts on AirPods).
+    func testLateRefillsLeaveGapsWithAShortLead() throws {
+        let gaps = try gapsWhileRefillsAreLate { $0.route.leadLimitOverride = .some(0.4) }
+        XCTAssertGreaterThan(gaps, 0)
+    }
+
+    /// In the background there's no lead limit: the renderer holds seconds, late refills don't stall it.
+    func testLateRefillsLeaveNoGapsInTheBackground() throws {
+        let gaps = try gapsWhileRefillsAreLate { output in
+            output.route.leadLimitOverride = nil
+            output.route.isInBackground = true
+        }
+        XCTAssertEqual(gaps, 0)
+    }
+
+    /// Locking and unlocking mid-playback: background lifts the limit and the renderer takes seconds,
+    /// foreground brings it back and the lead drains to it. No gap, no stall, nothing played twice.
+    func testBackgroundAndBackMidPlaybackPlaysOnWithoutGaps() throws {
+        let url = try makeToneFile(seconds: 20)
+        let (player, _) = makePlayer()
+        defer { player.stop() }
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+        output.route.leadLimitOverride = nil
+        let foregroundLead = try XCTUnwrap(output.route.leadLimit(), "the Mac's default output is AirPlay: no local limit")
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.5 })
+        let start = (wall: Date(), progress: player.progress)
+        var states = Set<AudioPlayerState>()
+        var mostAhead = 0.0
+
+        output.route.isInBackground = true
+        waitUntil(1.5) {
+            states.insert(player.state)
+            mostAhead = max(mostAhead, output.unheardContentSeconds())
+            return false
+        }
+        XCTAssertGreaterThan(mostAhead, foregroundLead + 0.5, "the renderer takes more in the background")
+
+        output.route.isInBackground = false
+        waitUntil(2.5) {
+            states.insert(player.state)
+            return false
+        }
+        XCTAssertEqual(states, [.playing])
+        XCTAssertEqual(output.lateRefillGaps, 0)
+        // nothing enqueued twice or skipped: what is heard follows the wall clock
+        XCTAssertEqual(player.progress - start.progress, Date().timeIntervalSince(start.wall), accuracy: 0.15)
+        XCTAssertTrue(waitUntil(mostAhead + 1) { output.unheardContentSeconds() < foregroundLead + 0.1 },
+                      "back to the foreground lead, ahead \(output.unheardContentSeconds())")
+    }
+
+    private func gapsWhileRefillsAreLate(_ configure: (SampleBufferAudioOutput) -> Void) throws -> Int {
+        let url = try makeToneFile(seconds: 8)
+        let (player, _) = makePlayer()
+        defer { player.stop() }
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+        configure(output)
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.5 })
+        output.addedRetryDelay = 0.6
+        var states = Set<AudioPlayerState>()
+        waitUntil(3) {
+            states.insert(player.state)
+            return false
+        }
+        XCTAssertEqual(states, [.playing], "the clock runs on: the gaps aren't stalls")
+        return output.lateRefillGaps
+    }
 }
 
 extension PlayerLifecycleSampleBufferTests {

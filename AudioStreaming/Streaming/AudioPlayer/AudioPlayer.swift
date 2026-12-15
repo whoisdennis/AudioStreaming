@@ -10,6 +10,13 @@ import OSLog
 open class AudioPlayer {
     public weak var delegate: AudioPlayerDelegate?
 
+    /// Renderer output only: receives one line per stall, resume and lead change, for an app's diagnostics log.
+    /// Off when `nil`. Called on the output queue; keep it short.
+    public static var rendererDiagnostics: ((String) -> Void)? {
+        get { SampleBufferAudioOutput.diagnostics }
+        set { SampleBufferAudioOutput.diagnostics = newValue }
+    }
+
     public var muted: Bool {
         get { sampleBufferOutput?.isMuted ?? playerContext.muted.value }
         set {
