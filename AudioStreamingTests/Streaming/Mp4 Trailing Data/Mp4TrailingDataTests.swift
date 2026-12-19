@@ -63,6 +63,42 @@ class Mp4TrailingDataTests: XCTestCase {
     }
 }
 
+extension Mp4TrailingDataTests {
+    /// seqwit-musik#49, 3: the trailing-data rule must not hide a parser error inside the audio data. For an MP4 with
+    /// its moov first the parser takes the packets' sizes from the sample table and never reads the mdat payload, so
+    /// damaged audio bytes raise no parser error there that the rule could swallow.
+    func test_Damaged_Audio_Bytes_Raise_No_Parser_Error() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "trailing-zero-padding", withExtension: "m4a"))
+        var data = try Data(contentsOf: url)
+        // Inside the mdat payload (4096 ..< 5279), in the block that also holds the first trailing bytes.
+        for index in 5_150 ..< 5_270 { data[index] = 0xFF }
+
+        let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: true)!
+        let playerContext = AudioPlayerContext()
+        let rendererContext = AudioRendererContext(configuration: .default, outputAudioFormat: outputFormat)
+        defer { rendererContext.clean() }
+        let processor = AudioFileStreamProcessor(playerContext: playerContext,
+                                                 rendererContext: rendererContext,
+                                                 outputAudioFormat: outputFormat.basicStreamDescription)
+        let entry = AudioEntry(source: Mp4Source(length: data.count),
+                               entryId: AudioEntryId(id: "entry"),
+                               outputAudioFormat: outputFormat)
+        playerContext.audioReadingEntry = entry
+        XCTAssertEqual(processor.openFileStream(with: kAudioFileM4AType), noErr)
+        defer { processor.closeFileStreamIfNeeded() }
+
+        // Up to the block that straddles the end of the audio data, unparsed by the trailing rule.
+        var offset = 0
+        while offset < 5_120 {
+            let chunk = data[offset ..< min(offset + 1024, data.count)]
+            XCTAssertEqual(processor.parseFileStreamBytes(data: chunk), noErr, "chunk at \(offset)")
+            offset += chunk.count
+        }
+        // The damaged audio bytes alone, without any trailing data: the parser accepts them.
+        XCTAssertEqual(processor.parseFileStreamBytes(data: data[5_120 ..< 5_279]), noErr)
+    }
+}
+
 private final class Mp4Source: CoreAudioStreamSource {
     let position = 0
     let length: Int
