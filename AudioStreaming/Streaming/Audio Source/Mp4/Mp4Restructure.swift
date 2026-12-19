@@ -301,8 +301,8 @@ final class Mp4Restructure {
         guard moovAtomType == Atoms.moov else {
             throw Mp4RestructureError.missingMoovAtom
         }
-        // the cmov check below reads past the moov header
-        guard moovAtomSize >= 16 else {
+        // the cmov check below reads past the moov header; a size past the data is a broken header, not an allocation
+        guard moovAtomSize >= 16, moovAtomSize <= originalData.length - offset else {
             throw Mp4RestructureError.invalidMoovAtom
         }
 

@@ -49,12 +49,19 @@ enum GaplessInfoResolver {
         let priming = Int(table.mPrimingFrames)
         let remainder = Int(table.mRemainderFrames)
         let valid = Int(table.mNumberValidFrames)
-        guard priming >= 0, remainder >= 0, valid >= 0, priming + remainder + valid > 0 else { return nil }
+        // A broken table must not trap: sums and the rate scale that overflow drop it like a missing one.
+        let (edges, edgesOverflow) = priming.addingReportingOverflow(remainder)
+        let (total, totalOverflow) = edges.addingReportingOverflow(valid)
+        guard priming >= 0, remainder >= 0, valid >= 0, !edgesOverflow, !totalOverflow, total > 0 else { return nil }
 
-        let scale = coreRateScale(format: format, packetCount: packetCount, tableFrames: priming + valid + remainder)
-        return GaplessInfo(primingFrames: priming * scale,
-                           remainderFrames: remainder * scale,
-                           validFrames: valid > 0 ? valid * scale : nil,
+        let scale = coreRateScale(format: format, packetCount: packetCount, tableFrames: total)
+        let (scaledPriming, primingOverflow) = priming.multipliedReportingOverflow(by: scale)
+        let (scaledRemainder, remainderOverflow) = remainder.multipliedReportingOverflow(by: scale)
+        let (scaledValid, validOverflow) = valid.multipliedReportingOverflow(by: scale)
+        guard !primingOverflow, !remainderOverflow, !validOverflow else { return nil }
+        return GaplessInfo(primingFrames: scaledPriming,
+                           remainderFrames: scaledRemainder,
+                           validFrames: valid > 0 ? scaledValid : nil,
                            origin: .packetTable)
     }
 
@@ -80,8 +87,9 @@ enum GaplessInfoResolver {
         guard isHighEfficiency else { return 1 }
         // with the packet count known, the table must account for every decoded frame
         if let packets = packetCount, packets > 0, format.mFramesPerPacket > 0 {
-            let decodedFrames = Int(packets) * Int(format.mFramesPerPacket)
-            return tableFrames * 2 == decodedFrames ? 2 : 1
+            let (decodedFrames, decodedOverflow) = Int(clamping: packets).multipliedReportingOverflow(by: Int(format.mFramesPerPacket))
+            let (doubled, doubledOverflow) = tableFrames.multipliedReportingOverflow(by: 2)
+            return !decodedOverflow && !doubledOverflow && doubled == decodedFrames ? 2 : 1
         }
         return 2
     }
