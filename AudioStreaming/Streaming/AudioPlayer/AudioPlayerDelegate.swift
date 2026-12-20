@@ -31,4 +31,12 @@ public protocol AudioPlayerDelegate: AnyObject {
 
     /// Tells the delegate when a metadata read occurred from the stream.
     func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String])
+
+    /// Tells the delegate the playing entry's stream was opened again from its first byte after a lost connection:
+    /// it has no byte ranges (a transcoded stream, a live one), so the audio that follows starts over.
+    func audioPlayerReopenedFromStart(player: AudioPlayer, entryId: AudioEntryId)
+}
+
+public extension AudioPlayerDelegate {
+    func audioPlayerReopenedFromStart(player _: AudioPlayer, entryId _: AudioEntryId) {}
 }

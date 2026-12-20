@@ -47,6 +47,30 @@ final class RemoteAudioSourceRetryTests: XCTestCase {
         wait(for: [resumed], timeout: 10)
         XCTAssertGreaterThan(server.refusedConnections, 0, "the first reconnect was expected to fail")
     }
+
+    /// The stream has no byte ranges: the reconnect opens it from its first byte, and the delegate hears of it, so a
+    /// player can open it at its position itself (seqwit-musik#58).
+    func test_A_Reconnect_From_The_First_Byte_Is_Reported() throws {
+        let reported = expectation(description: "reopened from the start")
+        reported.assertForOverFulfill = false
+        delegate = SourceDelegateSpy(onData: { _ in }, onReopenedFromStart: { reported.fulfill() })
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.mp3"))
+        source = RemoteAudioSource(networking: NetworkingClient(),
+                                   metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                                   icycastHeadersProcessor: IcycastHeadersProcessor(),
+                                   netStatusProvider: ConnectedNetStatusProvider(),
+                                   retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil),
+                                   url: url,
+                                   httpMethod: nil,
+                                   httpBody: nil,
+                                   underlyingQueue: DispatchQueue(label: "remote.audio.source.reopen.tests"),
+                                   httpHeaders: [:])
+        source.delegate = delegate
+
+        source.seek(at: 0)
+
+        wait(for: [reported], timeout: 10)
+    }
 }
 
 // MARK: - Helpers
@@ -60,10 +84,14 @@ private final class ConnectedNetStatusProvider: NetStatusProvider {
 
 private final class SourceDelegateSpy: AudioStreamSourceDelegate {
     private let onData: (Data) -> Void
+    private let onReopenedFromStart: () -> Void
 
-    init(onData: @escaping (Data) -> Void) {
+    init(onData: @escaping (Data) -> Void, onReopenedFromStart: @escaping () -> Void = {}) {
         self.onData = onData
+        self.onReopenedFromStart = onReopenedFromStart
     }
+
+    func reopenedFromStart(source _: CoreAudioStreamSource) { onReopenedFromStart() }
 
     func dataAvailable(source _: CoreAudioStreamSource, data: Data) { onData(data) }
     func errorOccurred(source _: CoreAudioStreamSource, error _: Error) {}
