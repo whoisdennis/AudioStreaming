@@ -15,6 +15,13 @@ public protocol AudioStreamSourceDelegate: AnyObject {
     func endOfFileOccurred(source: CoreAudioStreamSource)
     /// Indicates metadata read from stream
     func metadataReceived(data: [String: String])
+    /// Indicates the source opened its stream again from the first byte after a failure, as a stream without byte
+    /// ranges can only be: what follows repeats the audio from its start.
+    func reopenedFromStart(source: CoreAudioStreamSource)
+}
+
+public extension AudioStreamSourceDelegate {
+    func reopenedFromStart(source _: CoreAudioStreamSource) {}
 }
 
 public protocol CoreAudioStreamSource: AnyObject {

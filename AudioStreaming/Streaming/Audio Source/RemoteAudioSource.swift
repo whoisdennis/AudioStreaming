@@ -182,7 +182,7 @@ public class RemoteAudioSource: AudioStreamSource {
             guard let self = self else { return }
             guard connection.isConnected else { return }
             if self.waitingForNetwork {
-                self.seek(at: self.supportsSeek ? self.position : 0)
+                self.reopenAfterFailure()
                 self.waitingForNetwork = false
             }
         }
@@ -407,10 +407,18 @@ public class RemoteAudioSource: AudioStreamSource {
         return urlRequest
     }
 
+    /// Opens the stream again where it broke off, or from its first byte when it has no byte ranges; the delegate
+    /// hears of the latter once audio had come through, as the audio then repeats from its start.
+    private func reopenAfterFailure() {
+        let fromStart = !supportsSeek && position > 0
+        seek(at: supportsSeek ? position : 0)
+        if fromStart { delegate?.reopenedFromStart(source: self) }
+    }
+
     private func retryOnError() {
         retrierTimeout.retry { [weak self] in
             guard let self = self else { return }
-            self.seek(at: self.supportsSeek ? self.position : 0)
+            self.reopenAfterFailure()
         }
     }
 

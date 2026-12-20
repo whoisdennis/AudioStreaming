@@ -1462,6 +1462,15 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         }
     }
 
+    public func reopenedFromStart(source: CoreAudioStreamSource) {
+        guard let entry = playerContext.audioReadingEntry, entry.has(same: source) else { return }
+        let entryId = entry.id
+        asyncOnMain { [weak self] in
+            guard let self else { return }
+            self.delegate?.audioPlayerReopenedFromStart(player: self, entryId: entryId)
+        }
+    }
+
     public func errorOccurred(source: CoreAudioStreamSource, error: Error) {
         guard let entry = playerContext.audioReadingEntry, entry.has(same: source) else { return }
         raiseUnexpected(error: .networkError(.failure(error)))
