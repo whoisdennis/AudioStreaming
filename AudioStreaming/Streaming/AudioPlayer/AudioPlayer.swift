@@ -258,8 +258,13 @@ open class AudioPlayer {
     /// Tracks the current loop iteration (how many times we've looped so far)
     private var currentLoopIteration: Int = 0
 
+    /// - Parameter redirectHandler: Asked for every HTTP redirect of the player's requests, see `RedirectHandler`.
+    ///   Without one (`nil`, the default) every redirect is followed as `URLSession` does it: the headers given
+    ///   to `play(url:headers:)` and `queue(url:headers:)` and the URL's query go along to wherever the server
+    ///   points, also to another host. Pass a handler when those headers belong to one server alone.
     public init(configuration: AudioPlayerConfiguration = .default,
-                clientCertificateProvider: ClientCertificateProvider? = nil) {
+                clientCertificateProvider: ClientCertificateProvider? = nil,
+                redirectHandler: RedirectHandler? = nil) {
         let normalizedConfiguration = configuration.normalizeValues()
         self.configuration = normalizedConfiguration
         // `normalizeValues` guarantees a positive rate, so this cannot fail.
@@ -277,7 +282,8 @@ open class AudioPlayer {
         sourceQueue = DispatchQueue(label: "source.queue", qos: .default)
 
         entryProvider = AudioEntryProvider(
-            networkingClient: NetworkingClient(clientCertificateProvider: clientCertificateProvider),
+            networkingClient: NetworkingClient(clientCertificateProvider: clientCertificateProvider,
+                                               redirectHandler: redirectHandler),
             underlyingQueue: sourceQueue,
             outputAudioFormat: outputAudioFormat
         )

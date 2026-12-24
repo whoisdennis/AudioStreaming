@@ -11,9 +11,18 @@ import OSLog
 /// against servers that sit behind a client-certificate-authenticated proxy.
 public typealias ClientCertificateProvider = (URLAuthenticationChallenge) -> URLCredential?
 
+/// Decides what happens to an HTTP redirect of one of the player's requests: the task that was redirected, the
+/// redirect response and the request the session proposes to send next. Return that request (or an altered copy,
+/// for example without headers that belong to the first server alone) to follow the redirect, or `nil` to refuse
+/// it; the task then ends with the redirect response itself, which the player reports as `NetworkError.serverError`.
+/// Called on the session's delegate queue for every request of the player: probe, stream, seek, reconnect,
+/// MP4 restructure and queued entries.
+public typealias RedirectHandler = @Sendable (URLSessionTask, HTTPURLResponse, URLRequest) -> URLRequest?
+
 final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
     weak var taskProvider: StreamTaskProvider?
     var clientCertificateProvider: ClientCertificateProvider?
+    var redirectHandler: RedirectHandler?
 
     func stream(for task: URLSessionTask) -> NetworkDataStream? {
         guard let taskProvider = taskProvider else {
@@ -68,5 +77,18 @@ final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
             return
         }
         completionHandler(.useCredential, credential)
+    }
+
+    func urlSession(_: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void)
+    {
+        guard let redirectHandler else {
+            completionHandler(request)
+            return
+        }
+        completionHandler(redirectHandler(task, response, request))
     }
 }
