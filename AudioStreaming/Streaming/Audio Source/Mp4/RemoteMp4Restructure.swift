@@ -28,13 +28,19 @@ final class RemoteMp4Restructure {
 
     private let url: URL
     private let networking: NetworkingClient
+    private let httpHeaders: [String: String]
 
     private let mp4Restructure: Mp4Restructure
 
     private var ignoreFailureDueToCancel: Bool = false
 
-    init(url: URL, networking: NetworkingClient, restructure: Mp4Restructure = Mp4Restructure()) {
+    init(url: URL,
+         networking: NetworkingClient,
+         httpHeaders: [String: String] = [:],
+         restructure: Mp4Restructure = Mp4Restructure())
+    {
         self.url = url
+        self.httpHeaders = httpHeaders
         self.networking = networking
         self.audioData = Data()
         self.mp4Restructure = restructure
@@ -68,8 +74,14 @@ final class RemoteMp4Restructure {
             .responseStream { [weak self] event in
                 guard let self else { return }
                 switch event {
-                case .response:
-                    break
+                case let .response(response):
+                    // An error answer or a refused redirect has no atoms to look for.
+                    if let status = response?.statusCode, status >= 300 {
+                        self.ignoreFailureDueToCancel = true
+                        self.task?.cancel()
+                        self.task = nil
+                        completion(.failure(Mp4RestructureError.networkError(NetworkError.serverError)))
+                    }
                 case let .stream(.success(response)):
                     guard let data = response.data else {
                         self.audioData = Data()
@@ -154,6 +166,10 @@ final class RemoteMp4Restructure {
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
         urlRequest.timeoutInterval = 60
 
+        // Like the stream's own requests: without a `RedirectHandler` on the session these follow any redirect.
+        for header in httpHeaders {
+            urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
+        }
         urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
         urlRequest.addValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
