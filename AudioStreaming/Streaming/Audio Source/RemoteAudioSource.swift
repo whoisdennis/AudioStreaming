@@ -86,7 +86,7 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
-        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient)
+        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient, httpHeaders: httpHeaders)
         startNetworkService()
     }
     
