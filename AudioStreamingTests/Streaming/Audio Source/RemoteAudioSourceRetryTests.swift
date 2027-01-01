@@ -26,7 +26,8 @@ final class RemoteAudioSourceRetryTests: XCTestCase {
     /// until a later reconnect succeeds, and deliver that connection's audio.
     func test_Source_Keeps_Retrying_When_The_First_Reconnect_Fails() throws {
         let resumed = expectation(description: "audio from a reconnect after the failed one")
-        delegate = SourceDelegateSpy(onData: { data in
+        delegate = SourceDelegateSpy(onData: { [server] data in
+            server?.dropFirstStream()
             if data.contains(DroppingStreamServer.laterStreamByte) { resumed.fulfill() }
         })
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.mp3"))
@@ -53,7 +54,7 @@ final class RemoteAudioSourceRetryTests: XCTestCase {
     func test_A_Reconnect_From_The_First_Byte_Is_Reported() throws {
         let reported = expectation(description: "reopened from the start")
         reported.assertForOverFulfill = false
-        delegate = SourceDelegateSpy(onData: { _ in }, onReopenedFromStart: { reported.fulfill() })
+        delegate = SourceDelegateSpy(onData: { [server] _ in server?.dropFirstStream() }, onReopenedFromStart: { reported.fulfill() })
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.mp3"))
         source = RemoteAudioSource(networking: NetworkingClient(),
                                    metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
@@ -100,7 +101,7 @@ private final class SourceDelegateSpy: AudioStreamSourceDelegate {
 }
 
 /// A loopback HTTP server that behaves like a live stream on a flaky network: the first stream
-/// connection sends some audio and is cut mid-body, every connection in the `refuseWindow` after
+/// connection sends some audio and is cut mid-body by `dropFirstStream()`, every connection in the `refuseWindow` after
 /// that is closed before a response, and connections after the window are served again.
 /// The first stream's body is filled with `firstStreamByte`, every later one with `laterStreamByte`.
 private final class DroppingStreamServer {
@@ -112,6 +113,7 @@ private final class DroppingStreamServer {
     private let refuseWindow: TimeInterval
     private var droppedAt: Date?
     private var connections: [NWConnection] = []
+    private var firstStream: NWConnection?
     private(set) var port: UInt16 = 0
     private var _refusedConnections = 0
     var refusedConnections: Int { queue.sync { _refusedConnections } }
@@ -144,6 +146,17 @@ private final class DroppingStreamServer {
         }
     }
 
+    /// Cuts the first stream well short of its Content-Length, a dropped connection to URLSession. Called once its
+    /// audio has arrived: a cut right behind the bytes can overtake them.
+    func dropFirstStream() {
+        queue.async { [self] in
+            guard let connection = firstStream else { return }
+            firstStream = nil
+            droppedAt = Date()
+            connection.cancel()
+        }
+    }
+
     private func handle(_ connection: NWConnection) {
         connections.append(connection)
         connection.start(queue: queue)
@@ -161,18 +174,14 @@ private final class DroppingStreamServer {
             return
         }
         let isRangeProbe = request.range(of: "\r\nRange:", options: .caseInsensitive) != nil
-        let isFirstStream = droppedAt == nil && !isRangeProbe
+        let isFirstStream = droppedAt == nil && firstStream == nil && !isRangeProbe
         let header = "HTTP/1.1 200 OK\r\n"
             + "Content-Type: audio/mpeg\r\n"
             + "Content-Length: 100000000\r\n\r\n"
         var response = Data(header.utf8)
         let fill = droppedAt == nil ? Self.firstStreamByte : Self.laterStreamByte
         response.append(Data(repeating: fill, count: 4096))
-        connection.send(content: response, completion: .contentProcessed { [weak self, weak connection] _ in
-            guard isFirstStream, let self, let connection else { return }
-            // Closing well short of Content-Length is a dropped connection to URLSession.
-            self.droppedAt = Date()
-            connection.cancel()
-        })
+        if isFirstStream { firstStream = connection }
+        connection.send(content: response, completion: .contentProcessed { _ in })
     }
 }
