@@ -262,9 +262,11 @@ open class AudioPlayer {
     ///   Without one (`nil`, the default) every redirect is followed as `URLSession` does it: the headers given
     ///   to `play(url:headers:)` and `queue(url:headers:)` and the URL's query go along to wherever the server
     ///   points, also to another host. Pass a handler when those headers belong to one server alone.
+    /// - Parameter streamDataHandler: Gets the bytes of every remote entry as they arrive, see `StreamDataEvent`.
     public init(configuration: AudioPlayerConfiguration = .default,
                 clientCertificateProvider: ClientCertificateProvider? = nil,
-                redirectHandler: RedirectHandler? = nil) {
+                redirectHandler: RedirectHandler? = nil,
+                streamDataHandler: StreamDataHandler? = nil) {
         let normalizedConfiguration = configuration.normalizeValues()
         self.configuration = normalizedConfiguration
         // `normalizeValues` guarantees a positive rate, so this cannot fail.
@@ -285,7 +287,8 @@ open class AudioPlayer {
             networkingClient: NetworkingClient(clientCertificateProvider: clientCertificateProvider,
                                                redirectHandler: redirectHandler),
             underlyingQueue: sourceQueue,
-            outputAudioFormat: outputAudioFormat
+            outputAudioFormat: outputAudioFormat,
+            streamDataHandler: streamDataHandler
         )
 
         fileStreamProcessor = AudioFileStreamProcessor(
@@ -1479,7 +1482,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
 
     public func errorOccurred(source: CoreAudioStreamSource, error: Error) {
         guard let entry = playerContext.audioReadingEntry, entry.has(same: source) else { return }
-        raiseUnexpected(error: .networkError(.failure(error)))
+        raiseUnexpected(error: AudioPlayerError(sourceError: error))
     }
 
     public func endOfFileOccurred(source: CoreAudioStreamSource) {
