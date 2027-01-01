@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import OSLog
 
 // MARK: Internal State
 
@@ -96,6 +97,27 @@ public enum AudioPlayerError: LocalizedError, Equatable, Sendable {
             return error.localizedDescription
         case .other:
             return "Audio Player error"
+        }
+    }
+}
+
+extension AudioPlayerError {
+    /// A source's error as what it is: an error answer stays `.serverError`, and an MP4 that cannot be read is no
+    /// trouble of the network.
+    init(sourceError error: Error) {
+        switch error {
+        case let error as NetworkError:
+            self = .networkError(error)
+        case let error as Mp4RestructureError:
+            switch Mp4ProbeFailure(error) {
+            case let .lostConnection(inner): self = .networkError(.failure(inner))
+            case let .refused(inner): self = .networkError(inner)
+            case .unreadable:
+                Logger.error("⛔️ mp4 error: \(error)", category: .networking)
+                self = .streamParseBytesFailure(.invalidFile)
+            }
+        default:
+            self = .networkError(.failure(error))
         }
     }
 }

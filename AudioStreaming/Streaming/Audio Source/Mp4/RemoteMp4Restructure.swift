@@ -31,19 +31,22 @@ final class RemoteMp4Restructure {
     private let httpHeaders: [String: String]
 
     private let mp4Restructure: Mp4Restructure
+    private let onStreamData: ((StreamDataEvent) -> Void)?
 
     private var ignoreFailureDueToCancel: Bool = false
 
     init(url: URL,
          networking: NetworkingClient,
          httpHeaders: [String: String] = [:],
-         restructure: Mp4Restructure = Mp4Restructure())
+         restructure: Mp4Restructure = Mp4Restructure(),
+         onStreamData: ((StreamDataEvent) -> Void)? = nil)
     {
         self.url = url
         self.httpHeaders = httpHeaders
         self.networking = networking
         self.audioData = Data()
         self.mp4Restructure = restructure
+        self.onStreamData = onStreamData
     }
 
     func clear() {
@@ -70,9 +73,13 @@ final class RemoteMp4Restructure {
     /// [ftyp][moov][mdat]
     ///
     func optimizeIfNeeded(completion: @escaping (Result<RestructuredData?, Error>) -> Void) {
+        // A cancelled request reports nothing any more, so the flag of an earlier one may still stand.
+        ignoreFailureDueToCancel = false
+        let reporter = onStreamData.map { StreamDataReporter(requested: 0, handler: $0) }
         task = networking.stream(request: urlForPartialContent(with: url, offset: 0))
             .responseStream { [weak self] event in
                 guard let self else { return }
+                reporter?.report(event)
                 switch event {
                 case let .response(response):
                     // An error answer or a refused redirect has no atoms to look for.

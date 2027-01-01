@@ -28,6 +28,16 @@ public enum NetworkError: Error, Equatable {
     }
 }
 
+extension NetworkError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case let .failure(error): error.localizedDescription
+        case .serverError: "The server answered with an error"
+        case .missingData: "The server sent no data"
+        }
+    }
+}
+
 protocol StreamTaskProvider: AnyObject {
     func dataStream(for request: URLSessionTask) -> NetworkDataStream?
 }

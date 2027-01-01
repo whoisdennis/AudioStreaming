@@ -12,6 +12,26 @@ enum RemoteAudioSourceError: Error {
     case mp4NotSeekable
 }
 
+/// What a failed look for the MP4 atoms comes down to.
+enum Mp4ProbeFailure {
+    /// No answer, or one that broke off: worth another try.
+    case lostConnection(Error)
+    /// The server answered with an error.
+    case refused(NetworkError)
+    /// The answer came and is no MP4 that can be played.
+    case unreadable
+
+    init(_ error: Error) {
+        var inner = error
+        while case let Mp4RestructureError.networkError(wrapped) = inner { inner = wrapped }
+        switch inner {
+        case let error as NetworkError: self = .refused(error)
+        case is Mp4RestructureError: self = .unreadable
+        default: self = .lostConnection(inner)
+        }
+    }
+}
+
 public class RemoteAudioSource: AudioStreamSource {
     public weak var delegate: AudioStreamSourceDelegate?
 
@@ -50,6 +70,10 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private let mp4Restructure: RemoteMp4Restructure
+    /// An MP4's look for its atoms gets one more try after a lost connection, until one succeeds.
+    private var hasRetriedMp4Probe = false
+
+    private let onStreamData: ((StreamDataEvent) -> Void)?
 
     public let underlyingQueue: DispatchQueue
     let streamOperationQueue: OperationQueue
@@ -66,7 +90,8 @@ public class RemoteAudioSource: AudioStreamSource {
          httpMethod: String?,
          httpBody: Data?,
          underlyingQueue: DispatchQueue,
-         httpHeaders: [String: String])
+         httpHeaders: [String: String],
+         streamDataHandler: StreamDataHandler? = nil)
     {
         networkingClient = networking
         metadataStreamProcessor = metadataStreamSource
@@ -86,7 +111,10 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
-        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient, httpHeaders: httpHeaders)
+        let onStreamData = streamDataHandler.map { handler in { (event: StreamDataEvent) in handler(url, event) } }
+        self.onStreamData = onStreamData
+        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient, httpHeaders: httpHeaders,
+                                              onStreamData: onStreamData)
         startNetworkService()
     }
     
@@ -95,7 +123,8 @@ public class RemoteAudioSource: AudioStreamSource {
                      httpMethod: String?,
                      httpBody: Data?,
                      underlyingQueue: DispatchQueue,
-                     httpHeaders: [String: String])
+                     httpHeaders: [String: String],
+                     streamDataHandler: StreamDataHandler? = nil)
     {
         let metadataParser = MetadataParser()
         let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
@@ -111,7 +140,8 @@ public class RemoteAudioSource: AudioStreamSource {
                   httpMethod: httpMethod,
                   httpBody: httpBody,
                   underlyingQueue: underlyingQueue,
-                  httpHeaders: httpHeaders)
+                  httpHeaders: httpHeaders,
+                  streamDataHandler: streamDataHandler)
     }
 
     convenience init(networking: NetworkingClient,
@@ -210,9 +240,11 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func doPerfomOpen(seek seekOffset: Int) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
+        let reporter = onStreamData.map { StreamDataReporter(requested: seekOffset, handler: $0) }
         streamRequest = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self else { return }
+                reporter?.report(event)
                 self.handleResponse(event: event)
             }
             .resume()
@@ -243,6 +275,7 @@ public class RemoteAudioSource: AudioStreamSource {
             guard let self else { return }
             switch result {
             case let .success(value):
+                self.hasRetriedMp4Probe = false
                 if let value {
                     self.addStreamOperation {
                         let audioCount = self.processAudio(data: value.initialData)
@@ -253,6 +286,11 @@ public class RemoteAudioSource: AudioStreamSource {
                     self.doPerfomOpen(seek: 0)
                 }
             case let .failure(failure):
+                if case let .lostConnection(error) = Mp4ProbeFailure(failure), !self.hasRetriedMp4Probe {
+                    self.hasRetriedMp4Probe = true
+                    self.handleFailedStreamEvent(error: error)
+                    return
+                }
                 self.delegate?.errorOccurred(source: self, error: failure)
             }
         }

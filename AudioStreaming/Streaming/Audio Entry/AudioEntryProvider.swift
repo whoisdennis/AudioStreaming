@@ -15,14 +15,17 @@ final class AudioEntryProvider: AudioEntryProviding {
     private let networkingClient: NetworkingClient
     private let underlyingQueue: DispatchQueue
     private let outputAudioFormat: AVAudioFormat
+    private let streamDataHandler: StreamDataHandler?
 
     init(networkingClient: NetworkingClient,
          underlyingQueue: DispatchQueue,
-         outputAudioFormat: AVAudioFormat)
+         outputAudioFormat: AVAudioFormat,
+         streamDataHandler: StreamDataHandler? = nil)
     {
         self.networkingClient = networkingClient
         self.underlyingQueue = underlyingQueue
         self.outputAudioFormat = outputAudioFormat
+        self.streamDataHandler = streamDataHandler
     }
 
     func provideAudioEntry(url: URL, headers: [String: String]) -> AudioEntry {
@@ -49,7 +52,8 @@ final class AudioEntryProvider: AudioEntryProviding {
                           httpMethod: httpMethod,
                           httpBody: httpBody,
                           underlyingQueue: underlyingQueue,
-                          httpHeaders: headers)
+                          httpHeaders: headers,
+                          streamDataHandler: streamDataHandler)
     }
 
     func provideFileAudioSource(url: URL) -> CoreAudioStreamSource {
